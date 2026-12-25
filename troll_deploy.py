@@ -874,11 +874,39 @@ def run_cli(argv: list[str]) -> int:
     return backend.main()
 
 
+def hide_console_on_windows() -> None:
+    """
+    GUI 模式下隐藏 --console 打包带出的黑色控制台窗口。
+    保留 --console 编译参数是为了让 --cli 模式仍有标准输出；
+    仅在进入 GUI 分支时把控制台隐藏，单文件 exe 即可两全。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
 def main() -> int:
+    hide_console_on_windows()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    win = MainWindow()
-    win.show()
+    try:
+        win = MainWindow()
+        win.show()
+    except Exception as e:
+        # 避免 GUI 初始化失败时用户只看到一个空 cmd 窗口、看不到原因
+        import traceback
+
+        detail = traceback.format_exc()
+        log(f"[启动失败] {detail}")
+        QMessageBox.critical(None, "TrollDeploy 启动失败", f"{e}\n\n{detail[-1500:]}")
+        return 1
     return app.exec()
 
 
