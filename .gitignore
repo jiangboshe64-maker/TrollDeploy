@@ -1,0 +1,18 @@
+# PyInstaller 构建产物
+build/
+dist/
+*.spec
+
+# Python / macOS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# 运行时数据（不入库）
+devices.csv
+devices.csv.tmp
+PersistenceHelper_Embedded.tmp
+packages/*.ipa
+packages/*.tipa
+packages/*.dylib

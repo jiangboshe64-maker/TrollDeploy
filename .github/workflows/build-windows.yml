@@ -1,0 +1,83 @@
+name: Build Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build TrollDeploy.exe with PyInstaller
+        # 参数与本地 build.bat 保持一致：--paths backend 收集模块，
+        # --add-data "backend;backend" 作为兜底源码放进 _MEIPASS/backend
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console `
+            --name TrollDeploy `
+            --paths backend `
+            --add-data "backend;backend" `
+            --hidden-import=PySide6.QtCore `
+            --hidden-import=PySide6.QtGui `
+            --hidden-import=PySide6.QtWidgets `
+            --hidden-import=sparserestore `
+            --hidden-import=sparserestore.backup `
+            --hidden-import=sparserestore.mbdb `
+            --hidden-import=trollstore_bulk `
+            --hidden-import=pymobiledevice3.lockdown `
+            --hidden-import=pymobiledevice3.usbmux `
+            --hidden-import=pymobiledevice3.services.mobilebackup2 `
+            --hidden-import=pymobiledevice3.services.installation_proxy `
+            --hidden-import=pymobiledevice3.services.diagnostics `
+            --hidden-import=qrcode `
+            troll_deploy.py
+
+      - name: Verify artifact
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/TrollDeploy.exe")) {
+            throw "dist/TrollDeploy.exe not found"
+          }
+          Get-Item "dist/TrollDeploy.exe" | Format-List Name, Length, LastWriteTime
+
+      - name: Upload exe (manual runs only)
+        # Tag 构建直接发布到 Release，避免占用账号共用的 Actions artifact 配额；
+        # continue-on-error 防止配额耗尽把一次成功的构建标红。
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrollDeploy-windows
+          path: dist/TrollDeploy.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to GitHub Release
+        # !cancelled() 保证即使上一步 artifact 上传失败，Release 依然会发布
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/TrollDeploy.exe
+            PersistenceHelper_Embedded
+          generate_release_notes: true
