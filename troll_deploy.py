@@ -59,12 +59,13 @@ if getattr(sys, "frozen", False):
 sys.path.insert(0, str(DATA_DIR / "backend"))
 
 import requests  # noqa: E402
-from PySide6.QtCore import QObject, QThread, Qt, Signal  # noqa: E402
+from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QFont, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -73,6 +74,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -453,6 +455,31 @@ class FetchTrollFoolsWorker(QThread):
             self.done.emit(False, msg)
 
 
+class FetchHelperWorker(QThread):
+    """手动刷新 PersistenceHelper_Embedded 到本地缓存。"""
+
+    done = Signal(bool, str)
+
+    def run(self) -> None:
+        try:
+            log("[Helper] 从 GitHub 拉取 PersistenceHelper_Embedded ...")
+            resp = requests.get(backend.HELPER_URL, timeout=60)
+            resp.raise_for_status()
+            data = resp.content
+            if len(data) < 1024:
+                raise RuntimeError(f"文件异常小（{len(data)} B）")
+            tmp = backend.HELPER_FILE.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, backend.HELPER_FILE)
+            msg = f"Helper 已更新（{len(data)} B）"
+            log(f"[Helper] ✓ {msg}")
+            self.done.emit(True, msg)
+        except Exception as e:
+            msg = f"Helper 下载失败: {e}"
+            log(f"[Helper] ✗ {msg}")
+            self.done.emit(False, msg)
+
+
 # ---------------------------------------------------------------------------
 # 主窗口
 # ---------------------------------------------------------------------------
@@ -473,12 +500,18 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("TrollDeploy — 批量安装 TrollStore / 分发 TrollFools")
-        self.resize(1120, 760)
+        self.resize(1280, 860)
         self.server = PackageServer(8000)
-        self.worker: Optional[QThread] = None
+        self.scan_worker: Optional[QThread] = None
+        self.install_worker: Optional[InstallWorker] = None
+        self.fetch_worker: Optional[QThread] = None
         self.device_rows: dict[str, dict[str, str]] = {}
+        self.checked_udids: set[str] = set()
         self._build_ui()
         BUS.message.connect(self.append_log)
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setInterval(8000)
+        self.auto_timer.timeout.connect(self.refresh_devices)
         self.refresh_devices()
         self.append_log(f"[{backend.now_str()}] 数据目录: {DATA_DIR}")
         self.append_log(f"[{backend.now_str()}] Windows 端需已安装 iTunes（提供 usbmuxd 驱动）")
@@ -488,43 +521,83 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
         v = QVBoxLayout(root)
         v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(8)
 
         # 顶部状态条
         top = QHBoxLayout()
         self.lbl_helper = QLabel()
+        self.btn_refresh_helper = QPushButton("更新 Helper")
+        self.btn_refresh_helper.setToolTip("从 GitHub 重新下载 PersistenceHelper_Embedded")
         self.lbl_lan = QLabel(f"局域网 IP: {', '.join(get_lan_ips()) or '未检测到'}")
-        self.lbl_guide = QLabel("每台必经：Tips→Install TrollStore → Settings→Persistence Helper(Tips) → URL Scheme Enabled→Rebuild Now")
+        self.btn_guide = QPushButton("操作指引")
         top.addWidget(self.lbl_helper)
+        top.addWidget(self.btn_refresh_helper)
+        top.addWidget(QLabel("  |  "))
         top.addWidget(self.lbl_lan)
         top.addStretch()
+        top.addWidget(self.btn_guide)
         v.addLayout(top)
-        hint = QLabel(self.lbl_guide.text())
-        hint.setStyleSheet("color:#646a73;font-size:12px;padding:2px 0 6px 0")
-        v.addWidget(hint)
-        self._update_helper_label()
+
+        # 四步流程条：根据台账状态自动高亮
+        step_row = QHBoxLayout()
+        self.step_labels: list[QLabel] = []
+        for text in ("① 连接 USB / 信任电脑", "② 批量替换 Tips 装 TrollStore",
+                     "③ 手机点 Install TrollStore + Persistence Helper",
+                     "④ 启动分发服务装包 / TrollFools 注入 dylib"):
+            lbl = QLabel(text)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet("background:#f2f3f5;color:#646a73;padding:5px 8px;border-radius:4px;font-size:12px")
+            step_row.addWidget(lbl, stretch=1)
+            self.step_labels.append(lbl)
+        v.addLayout(step_row)
+        self.lbl_stats = QLabel("统计：加载中 ...")
+        self.lbl_stats.setStyleSheet("color:#1f2329;font-size:12px")
+        v.addWidget(self.lbl_stats)
 
         # 设备表
-        tbl_box = QGroupBox("设备列表（USB 连接后点「刷新设备」）")
+        tbl_box = QGroupBox("设备列表（勾选要操作的设备；右键单行可单独操作）")
         tbl_v = QVBoxLayout(tbl_box)
         tb_bar = QHBoxLayout()
         self.btn_refresh = QPushButton("刷新设备")
-        self.btn_select_all = QPushButton("全选 / 反选")
-        self.btn_import = QPushButton("导入台账 CSV")
-        self.btn_export = QPushButton("导出台账 CSV")
-        self.btn_mark_done = QPushButton("标记选中为已完成")
-        self.btn_clear_error = QPushButton("清除选中错误")
-        for b in (self.btn_refresh, self.btn_select_all, self.btn_import,
-                  self.btn_export, self.btn_mark_done, self.btn_clear_error):
-            tb_bar.addWidget(b)
+        self.chk_auto = QCheckBox("自动刷新")
+        self.chk_auto.setToolTip("每 8 秒自动扫描 USB 设备")
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("搜索 UDID / 设备名 / 备注 ...")
+        self.ed_search.setFixedWidth(220)
+        self.cb_stage_filter = QComboBox()
+        self.cb_stage_filter.addItem("全部阶段", "")
+        for text, val in (("待处理", backend.STAGE_PENDING), ("已替换", backend.STAGE_RESTORED),
+                          ("已完成", backend.STAGE_DONE), ("失败", backend.STAGE_FAILED)):
+            self.cb_stage_filter.addItem(text, val)
+        for w in (self.btn_refresh, self.chk_auto, self.ed_search, self.cb_stage_filter):
+            tb_bar.addWidget(w)
         tb_bar.addStretch()
         self.lbl_dev_count = QLabel("在线 0 台")
         tb_bar.addWidget(self.lbl_dev_count)
         tbl_v.addLayout(tb_bar)
 
+        tb_bar2 = QHBoxLayout()
+        self.btn_select_all = QPushButton("全选 / 反选")
+        self.btn_import = QPushButton("导入台账 CSV")
+        self.btn_export = QPushButton("导出台账 CSV")
+        self.cb_stage = QComboBox()
+        for text, val in (("待处理", backend.STAGE_PENDING), ("已替换", backend.STAGE_RESTORED),
+                          ("已完成", backend.STAGE_DONE), ("失败", backend.STAGE_FAILED)):
+            self.cb_stage.addItem(text, val)
+        self.btn_mark_selected = QPushButton("标记选中阶段")
+        self.btn_retry_failed = QPushButton("仅重试失败")
+        self.btn_clear_error = QPushButton("清除选中错误")
+        for w in (self.btn_select_all, self.btn_import, self.btn_export, self.cb_stage,
+                  self.btn_mark_selected, self.btn_retry_failed, self.btn_clear_error):
+            tb_bar2.addWidget(w)
+        tb_bar2.addStretch()
+        tbl_v.addLayout(tb_bar2)
+
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(self.TABLE_HEADERS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for c in range(1, len(COLUMNS)):
             self.table.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeToContents)
@@ -549,11 +622,13 @@ class MainWindow(QMainWindow):
         form.addRow("信任等待(秒):", self.ed_pair_timeout)
         form.addRow("", self.chk_dry_run)
         btn_row = QHBoxLayout()
-        self.btn_install_sel = QPushButton("安装 TrollStore（选中）")
+        self.btn_install_sel = QPushButton("安装选中")
         self.btn_install_sel.setStyleSheet("background:#165dff;color:white;padding:7px")
-        self.btn_install_all = QPushButton("安装全部待处理/失败")
-        btn_row.addWidget(self.btn_install_sel)
-        btn_row.addWidget(self.btn_install_all)
+        self.btn_install_all = QPushButton("安装全部待处理")
+        self.btn_stop_install = QPushButton("停止")
+        self.btn_stop_install.setEnabled(False)
+        for b in (self.btn_install_sel, self.btn_install_all, self.btn_stop_install):
+            btn_row.addWidget(b)
         form.addRow(btn_row)
         ops.addWidget(box_install, stretch=1)
 
@@ -564,19 +639,39 @@ class MainWindow(QMainWindow):
         self.ed_port = QSpinBox()
         self.ed_port.setRange(1024, 65535)
         self.ed_port.setValue(8000)
-        port_row.addWidget(self.ed_port)
-        port_row.addStretch()
-        dist_v.addLayout(port_row)
         self.btn_server = QPushButton("启动分发服务")
         self.btn_server.setStyleSheet("background:#00b42a;color:white;padding:7px")
-        self.btn_open_page = QPushButton("打开分发页")
+        port_row.addWidget(self.ed_port)
+        port_row.addWidget(self.btn_server)
+        port_row.addStretch()
+        dist_v.addLayout(port_row)
+
+        btn_row2 = QHBoxLayout()
         self.btn_fetch_tf = QPushButton("下载 TrollFools.tipa")
-        self.btn_open_pkg = QPushButton("打开 packages 目录")
-        for b in (self.btn_server, self.btn_open_page, self.btn_fetch_tf, self.btn_open_pkg):
-            dist_v.addWidget(b)
+        self.btn_import_pkg = QPushButton("导入 IPA / dylib")
+        self.btn_open_pkg = QPushButton("打开 packages")
+        self.btn_copy_url = QPushButton("复制手机访问地址")
+        for b in (self.btn_fetch_tf, self.btn_import_pkg, self.btn_open_pkg, self.btn_copy_url):
+            btn_row2.addWidget(b)
+        dist_v.addLayout(btn_row2)
+
+        btn_row3 = QHBoxLayout()
+        self.btn_open_page = QPushButton("在电脑打开分发页")
+        self.btn_copy_scheme = QPushButton("复制一键安装链接")
+        for b in (self.btn_open_page, self.btn_copy_scheme):
+            btn_row3.addWidget(b)
+        btn_row3.addStretch()
+        dist_v.addLayout(btn_row3)
+
+        self.lbl_server_url = QLabel("手机访问地址：未启动")
+        self.lbl_server_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_server_url.setStyleSheet("color:#165dff;font-weight:600;font-size:12px")
+        self.lbl_pkg_check = QLabel()
         self.lbl_pkg = QLabel()
         self.lbl_pkg.setWordWrap(True)
         self.lbl_pkg.setStyleSheet("color:#646a73;font-size:12px")
+        dist_v.addWidget(self.lbl_server_url)
+        dist_v.addWidget(self.lbl_pkg_check)
         dist_v.addWidget(self.lbl_pkg)
         dist_v.addStretch()
         ops.addWidget(box_dist, stretch=1)
@@ -585,6 +680,13 @@ class MainWindow(QMainWindow):
         # 日志
         log_box = QGroupBox("运行日志")
         log_v = QVBoxLayout(log_box)
+        log_bar = QHBoxLayout()
+        self.btn_clear_log = QPushButton("清空日志")
+        self.btn_save_log = QPushButton("保存日志")
+        log_bar.addStretch()
+        log_bar.addWidget(self.btn_clear_log)
+        log_bar.addWidget(self.btn_save_log)
+        log_v.addLayout(log_bar)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
@@ -596,18 +698,33 @@ class MainWindow(QMainWindow):
         v.addWidget(log_box, stretch=2)
 
         # 信号绑定
+        self.btn_refresh_helper.clicked.connect(self.refresh_helper)
+        self.btn_guide.clicked.connect(self.show_guide)
         self.btn_refresh.clicked.connect(self.refresh_devices)
+        self.chk_auto.toggled.connect(self.toggle_auto_refresh)
+        self.ed_search.textChanged.connect(self._render_table)
+        self.cb_stage_filter.currentIndexChanged.connect(self._render_table)
+        self.table.itemChanged.connect(self.on_item_changed)
+        self.table.customContextMenuRequested.connect(self.show_table_menu)
         self.btn_select_all.clicked.connect(self.toggle_select_all)
         self.btn_import.clicked.connect(self.import_ledger)
         self.btn_export.clicked.connect(self.export_ledger)
-        self.btn_mark_done.clicked.connect(lambda: self.mark_selected(backend.STAGE_DONE))
+        self.btn_mark_selected.clicked.connect(self.mark_selected)
+        self.btn_retry_failed.clicked.connect(self.retry_failed)
         self.btn_clear_error.clicked.connect(self.clear_selected_error)
-        self.btn_install_sel.clicked.connect(lambda: self.start_install(False))
-        self.btn_install_all.clicked.connect(lambda: self.start_install(True))
+        self.btn_install_sel.clicked.connect(lambda: self.start_install())
+        self.btn_install_all.clicked.connect(lambda: self.start_install(all_pending=True))
+        self.btn_stop_install.clicked.connect(self.stop_install)
         self.btn_server.clicked.connect(self.toggle_server)
         self.btn_open_page.clicked.connect(self.open_server_page)
         self.btn_fetch_tf.clicked.connect(self.fetch_trollfools)
+        self.btn_import_pkg.clicked.connect(self.import_packages)
         self.btn_open_pkg.clicked.connect(self.open_packages_dir)
+        self.btn_copy_url.clicked.connect(self.copy_server_url)
+        self.btn_copy_scheme.clicked.connect(self.copy_install_scheme)
+        self.btn_clear_log.clicked.connect(lambda: self.txt_log.clear())
+        self.btn_save_log.clicked.connect(self.save_log)
+        self._update_helper_label()
         self.update_pkg_label()
 
     # --- UI 辅助 ---
@@ -619,25 +736,68 @@ class MainWindow(QMainWindow):
             self.lbl_helper.setText("Helper 未缓存（首次安装时自动下载）")
 
     def update_pkg_label(self) -> None:
-        files = [p.name for p in PACKAGES_DIR.iterdir()
-                 if p.is_file() and p.suffix.lower() in (".ipa", ".tipa", ".dylib")]
-        self.lbl_pkg.setText("packages: " + (", ".join(files) if files else "空（点「下载 TrollFools.tipa」开始）"))
+        files = {p.name.lower(): p.name for p in PACKAGES_DIR.iterdir()
+                 if p.is_file() and p.suffix.lower() in (".ipa", ".tipa", ".dylib")}
+        self.lbl_pkg.setText("packages: " + (", ".join(files.values()) if files else "空（点「下载 TrollFools.tipa」或「导入 IPA / dylib」）"))
+        checks = []
+        for need in ("trollfools.tipa", "touchdemo.ipa", "libttkall.dylib"):
+            checks.append(f"{'✓' if need in files else '✗'} {need}")
+        self.lbl_pkg_check.setText("必需包：" + "   ".join(checks))
+        self.update_server_url_label()
+
+    def update_server_url_label(self) -> None:
+        if self.server.httpd:
+            self.lbl_server_url.setText(f"手机访问地址：{self.server.url()}")
+        else:
+            self.lbl_server_url.setText("手机访问地址：未启动（点「启动分发服务」）")
 
     def append_log(self, text: str) -> None:
         self.txt_log.append(text)
         self.txt_log.moveCursor(QTextCursor.End)
 
+    def show_guide(self) -> None:
+        """把命令行/手工步骤全部做成界面指引，新手照着点即可。"""
+        QMessageBox.information(
+            self,
+            "操作指引（50 台批量流程）",
+            "① 前置：Windows 装 iTunes；50 台统一关闭「查找我的 iPhone」、解锁亮屏、点「信任此电脑」、关自动更新。\n\n"
+            "② 安装 TrollStore：点「刷新设备」→ 勾选设备（或「全选」）→ 点「安装选中」。\n"
+            "   失败的机器可直接点「仅重试失败」，无需重跑全部。\n\n"
+            "③ 每台手机必点的两步（PC 无法代点）：\n"
+            "   Tips → Install TrollStore\n"
+            "   TrollStore → Settings → Install Persistence Helper → 选 Tips\n"
+            "   完成后在表格勾选这些机器，选「已完成」→「标记选中阶段」。\n\n"
+            "④ 分发装包：点「下载 TrollFools.tipa」并用「导入 IPA / dylib」加入 TouchDemo.ipa、libTTKAll.dylib，"
+            "再点「启动分发服务」。\n"
+            "   首次每台手机先在 TrollStore → Settings 打开 URL Scheme Enabled → Rebuild Now。\n"
+            "   手机连同一 Wi-Fi，Safari 打开上面的「手机访问地址」，点一键安装或扫码。\n\n"
+            "⑤ 注入 dylib：手机上打开 TrollFools → 选 TikTok → 注入 libTTKAll.dylib → 强杀重启 TikTok。\n\n"
+            "提示：设备表格支持右键单台操作；「自动刷新」可监听 USB 热插拔；日志可导出存档。",
+        )
+
     def refresh_devices(self) -> None:
+        if self.scan_worker and self.scan_worker.isRunning():
+            return
         self.btn_refresh.setEnabled(False)
         self.lbl_dev_count.setText("扫描中 ...")
-        self.worker = RefreshWorker()
-        self.worker.row.connect(self.upsert_row)
-        self.worker.finished_scan.connect(self.on_scan_done)
-        self.worker.start()
+        w = RefreshWorker()
+        self.scan_worker = w
+        w.row.connect(self.upsert_row)
+        w.finished_scan.connect(self.on_scan_done)
+        w.start()
+
+    def toggle_auto_refresh(self, enabled: bool) -> None:
+        if enabled:
+            self.auto_timer.start()
+            log("[USB] 自动刷新已开启（每 8 秒）")
+        else:
+            self.auto_timer.stop()
+            log("[USB] 自动刷新已关闭")
 
     def upsert_row(self, info: dict[str, str]) -> None:
         udid = info["udid"]
-        self.device_rows[udid.lower()] = info
+        key = udid.lower()
+        self.device_rows[key] = info
         # 同步写入台账（保留用户已有 label/host_app）
         backend.update_row(
             udid,
@@ -667,37 +827,116 @@ class MainWindow(QMainWindow):
                     "supported": "-", "trusted": "-", "stage": rec.get("stage", ""),
                     "error": rec.get("error", ""), "host_app": rec.get("host_app", ""),
                 }
+
+        keyword = self.ed_search.text().strip().lower()
+        stage_filter = self.cb_stage_filter.currentData()
         rows = sorted(merged.values(), key=lambda r: (STAGE_ORDER.get(r.get("stage", ""), 9), r["udid"]))
-        self.table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
+        visible = []
+        for r in rows:
+            if stage_filter and r.get("stage") != stage_filter:
+                continue
+            if keyword and not any(keyword in str(r.get(k, "")).lower() for k in ("udid", "label", "error")):
+                continue
+            visible.append(r)
+
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(visible))
+        for i, r in enumerate(visible):
             vals = [r["udid"], r.get("label", ""), r.get("version", ""), r.get("supported", ""),
                     r.get("trusted", ""), r.get("stage", ""), r.get("error", "")]
             for c, val in enumerate(vals):
                 item = QTableWidgetItem(val)
                 if c == 0:
                     item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                    item.setCheckState(Qt.Checked if r.get("trusted") == "已信任" else Qt.Unchecked)
+                    item.setCheckState(Qt.Checked if r["udid"].lower() in self.checked_udids else Qt.Unchecked)
                 if c == 5 and val == backend.STAGE_FAILED:
                     item.setForeground(Qt.red)
                 elif c == 5 and val == backend.STAGE_DONE:
                     item.setForeground(Qt.darkGreen)
                 self.table.setItem(i, c, item)
+        self.table.blockSignals(False)
+        self._update_stats_and_steps(list(ledger.values()))
+
+    def _update_stats_and_steps(self, ledger: list[dict[str, str]]) -> None:
+        online = sum(1 for r in self.device_rows.values() if r.get("trusted") == "已信任")
+        cnt = {s: sum(1 for r in ledger if r.get("stage") == s) for s in
+               (backend.STAGE_PENDING, backend.STAGE_RESTORED, backend.STAGE_DONE, backend.STAGE_FAILED)}
+        self.lbl_stats.setText(
+            f"统计：在线 {online} 台 | 待处理 {cnt[backend.STAGE_PENDING]} | "
+            f"已替换 {cnt[backend.STAGE_RESTORED]} | 已完成 {cnt[backend.STAGE_DONE]} | "
+            f"失败 {cnt[backend.STAGE_FAILED]} | 台账总计 {len(ledger)} 台"
+        )
+        active = [online > 0,
+                  cnt[backend.STAGE_RESTORED] + cnt[backend.STAGE_DONE] > 0,
+                  cnt[backend.STAGE_DONE] > 0,
+                  self.server.httpd is not None]
+        for lbl, on in zip(self.step_labels, active):
+            lbl.setStyleSheet(
+                "background:#e8ffea;color:#00b42a;padding:5px 8px;border-radius:4px;font-size:12px;font-weight:600"
+                if on else
+                "background:#f2f3f5;color:#646a73;padding:5px 8px;border-radius:4px;font-size:12px"
+            )
+
+    def on_item_changed(self, item: QTableWidgetItem) -> None:
+        """用户勾选/取消时同步集合，保证筛选和刷新后勾选不丢。"""
+        if item.column() != 0:
+            return
+        key = item.text().strip().lower()
+        if not key:
+            return
+        if item.checkState() == Qt.Checked:
+            self.checked_udids.add(key)
+        else:
+            self.checked_udids.discard(key)
 
     def selected_udids(self) -> list[str]:
-        out = []
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item and item.checkState() == Qt.Checked:
-                out.append(item.text().strip())
-        return out
+        return sorted(self.checked_udids)
 
     def toggle_select_all(self) -> None:
         items = [self.table.item(r, 0) for r in range(self.table.rowCount())]
         if not items:
             return
         target = Qt.Unchecked if all(i.checkState() == Qt.Checked for i in items) else Qt.Checked
+        self.table.blockSignals(True)
         for i in items:
             i.setCheckState(target)
+            key = i.text().strip().lower()
+            if target == Qt.Checked:
+                self.checked_udids.add(key)
+            else:
+                self.checked_udids.discard(key)
+        self.table.blockSignals(False)
+
+    def show_table_menu(self, pos: Any) -> None:
+        """单行右键菜单：单台安装/标记/复制 UDID，无需切到命令行。"""
+        item = self.table.itemAt(pos)
+        if not item:
+            return
+        row = item.row()
+        udid = self.table.item(row, 0).text().strip()
+        menu = QMenu(self)
+        act_install = menu.addAction("仅安装此台 TrollStore")
+        act_done = menu.addAction("标记此台为「已完成」")
+        act_pending = menu.addAction("标记此台为「待处理」")
+        act_clear = menu.addAction("清除此台错误备注")
+        act_copy = menu.addAction("复制 UDID")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen == act_install:
+            self.start_install(udids=[udid])
+        elif chosen == act_done:
+            backend.update_row(udid, stage=backend.STAGE_DONE, error="")
+            self._render_table()
+            log(f"[台账] {udid[:8]} → 已完成")
+        elif chosen == act_pending:
+            backend.update_row(udid, stage=backend.STAGE_PENDING, error="")
+            self._render_table()
+            log(f"[台账] {udid[:8]} → 待处理")
+        elif chosen == act_clear:
+            backend.update_row(udid, error="")
+            self._render_table()
+        elif chosen == act_copy:
+            QApplication.clipboard().setText(udid)
+            log(f"[台账] 已复制 UDID: {udid}")
 
     def import_ledger(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "导入台账 CSV", str(DATA_DIR), "CSV (*.csv)")
@@ -705,6 +944,7 @@ class MainWindow(QMainWindow):
             return
         import shutil
         shutil.copyfile(path, backend.LEDGER_FILE)
+        self.checked_udids.clear()
         self._render_table()
         log(f"[台账] 已导入 {path}")
 
@@ -716,13 +956,14 @@ class MainWindow(QMainWindow):
         shutil.copyfile(backend.LEDGER_FILE, path)
         log(f"[台账] 已导出 {path}")
 
-    def mark_selected(self, stage: str) -> None:
+    def mark_selected(self) -> None:
         udids = self.selected_udids()
+        if not udids:
+            QMessageBox.information(self, "提示", "请先勾选设备")
+            return
+        stage = str(self.cb_stage.currentData())
         for udid in udids:
-            if stage == backend.STAGE_DONE:
-                backend.update_row(udid, stage=stage, error="")
-            else:
-                backend.update_row(udid, stage=stage)
+            backend.update_row(udid, stage=stage, error="" if stage == backend.STAGE_DONE else None)
         self._render_table()
         log(f"[台账] 已标记 {len(udids)} 台为 {stage}")
 
@@ -734,19 +975,26 @@ class MainWindow(QMainWindow):
 
     # --- 安装 ---
 
-    def start_install(self, all_pending: bool) -> None:
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "提示", "已有任务正在运行")
+    def start_install(
+        self,
+        udids: Optional[list[str]] = None,
+        all_pending: bool = False,
+        only_failed: bool = False,
+    ) -> None:
+        if self.install_worker and self.install_worker.isRunning():
+            QMessageBox.information(self, "提示", "已有安装任务正在运行")
             return
-        if all_pending:
-            udids = [
-                r["udid"] for r in backend.read_ledger()
-                if r.get("udid") and r.get("stage") in (backend.STAGE_PENDING, backend.STAGE_FAILED)
-            ]
-        else:
-            udids = self.selected_udids()
+        if udids is None:
+            ledger = backend.read_ledger()
+            if only_failed:
+                udids = [r["udid"] for r in ledger if r.get("udid") and r.get("stage") == backend.STAGE_FAILED]
+            elif all_pending:
+                udids = [r["udid"] for r in ledger
+                         if r.get("udid") and r.get("stage") in (backend.STAGE_PENDING, backend.STAGE_FAILED)]
+            else:
+                udids = self.selected_udids()
         if not udids:
-            QMessageBox.warning(self, "无目标设备", "请先刷新并勾选设备，或确保台账中有待处理设备")
+            QMessageBox.warning(self, "无目标设备", "请先刷新并勾选设备，或确保台账中有待处理 / 失败设备")
             return
 
         try:
@@ -759,17 +1007,28 @@ class MainWindow(QMainWindow):
         self.progress.show()
         self.btn_install_sel.setEnabled(False)
         self.btn_install_all.setEnabled(False)
+        self.btn_retry_failed.setEnabled(False)
+        self.btn_stop_install.setEnabled(True)
         log(f"[安装] 目标 {len(udids)} 台 | 宿主 {self.ed_host.text()} | 并发 {self.ed_workers.value()}")
         w = InstallWorker(
             udids, helper, self.ed_host.text().strip(), self.ed_workers.value(),
             float(self.ed_pair_timeout.value()), self.chk_dry_run.isChecked(),
         )
-        self.worker = w
+        self.install_worker = w
         w.result.connect(self.on_install_result)
         w.finished_all.connect(self.on_install_done)
         # QThread.finished 必定投递，作为 UI 恢复的兜底，防止自定义信号在线程退出瞬间丢失
         w.finished.connect(self._reset_install_ui)
         w.start()
+
+    def retry_failed(self) -> None:
+        self.start_install(only_failed=True)
+
+    def stop_install(self) -> None:
+        if self.install_worker and self.install_worker.isRunning():
+            self.install_worker.cancel()
+            self.btn_stop_install.setEnabled(False)
+            log("[安装] 已请求停止：当前正在执行的设备完成后不再继续下一台")
 
     def on_install_result(self, udid: str, ok: bool, stage: str, error: str) -> None:
         self._render_table()
@@ -778,17 +1037,19 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.btn_install_sel.setEnabled(True)
         self.btn_install_all.setEnabled(True)
+        self.btn_retry_failed.setEnabled(True)
+        self.btn_stop_install.setEnabled(False)
         self._render_table()
 
     def on_install_done(self, ok_cnt: int, fail_cnt: int) -> None:
         self._reset_install_ui()
         log(f"[安装] 结束：成功 {ok_cnt} 台，失败 {fail_cnt} 台")
         if fail_cnt:
-            QMessageBox.warning(self, "安装结束", f"成功 {ok_cnt} 台，失败 {fail_cnt} 台；失败原因见台账备注")
+            QMessageBox.warning(self, "安装结束", f"成功 {ok_cnt} 台，失败 {fail_cnt} 台；失败原因见台账备注，可点「仅重试失败」")
         else:
             QMessageBox.information(self, "安装结束", f"全部 {ok_cnt} 台已替换并重启\n请依次在手机上点 Install TrollStore 与 Persistence Helper")
 
-    # --- 分发服务 ---
+    # --- 分发服务与包管理 ---
 
     def toggle_server(self) -> None:
         if self.server.httpd:
@@ -806,6 +1067,8 @@ class MainWindow(QMainWindow):
                                         "首次使用需在 TrollStore 设置里开启 URL Scheme Enabled 并 Rebuild Now")
             except Exception as e:
                 QMessageBox.critical(self, "启动失败", f"端口 {self.ed_port.value()} 可能被占用: {e}")
+        self.update_server_url_label()
+        self._render_table()
 
     def open_server_page(self) -> None:
         if not self.server.httpd:
@@ -814,18 +1077,79 @@ class MainWindow(QMainWindow):
         import webbrowser
         webbrowser.open(self.server.url())
 
+    def copy_server_url(self) -> None:
+        if not self.server.httpd:
+            QMessageBox.information(self, "提示", "请先启动分发服务，再复制地址")
+            return
+        url = self.server.url()
+        QApplication.clipboard().setText(url)
+        log(f"[分发] 已复制手机访问地址: {url}")
+
+    def copy_install_scheme(self) -> None:
+        if not self.server.httpd:
+            QMessageBox.information(self, "提示", "请先启动分发服务")
+            return
+        pkgs = sorted(p for p in PACKAGES_DIR.iterdir()
+                      if p.is_file() and p.suffix.lower() in (".ipa", ".tipa"))
+        if not pkgs:
+            QMessageBox.information(self, "提示", "packages 里还没有 IPA / tipa 包")
+            return
+        direct = f"{self.server.url()}files/{urllib.parse.quote(pkgs[0].name)}"
+        scheme = f"apple-magnifier://install?url={urllib.parse.quote(direct, safe=':/')}"
+        QApplication.clipboard().setText(scheme)
+        log(f"[分发] 已复制 {pkgs[0].name} 的一键安装链接")
+
     def fetch_trollfools(self) -> None:
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "提示", "已有任务正在运行")
+        if self.fetch_worker and self.fetch_worker.isRunning():
+            QMessageBox.information(self, "提示", "正在下载中，请稍候")
             return
         w = FetchTrollFoolsWorker()
-        self.worker = w
+        self.fetch_worker = w
         w.done.connect(self.on_fetch_done)
         w.start()
 
     def on_fetch_done(self, ok: bool, msg: str) -> None:
         self.update_pkg_label()
         QMessageBox.information(self, "下载 TrollFools.tipa", msg)
+
+    def refresh_helper(self) -> None:
+        if self.fetch_worker and self.fetch_worker.isRunning():
+            QMessageBox.information(self, "提示", "已有下载任务正在运行")
+            return
+        w = FetchHelperWorker()
+        self.fetch_worker = w
+        w.done.connect(self.on_helper_done)
+        w.start()
+
+    def on_helper_done(self, ok: bool, msg: str) -> None:
+        self._update_helper_label()
+        QMessageBox.information(self, "更新 Helper", msg)
+
+    def import_packages(self) -> None:
+        """通过文件选择框把 IPA / tipa / dylib 加入 packages，替代手工拷贝。"""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入分发包（可多选）", str(DATA_DIR), "安装包 (*.ipa *.tipa *.dylib)"
+        )
+        if not paths:
+            return
+        import shutil
+
+        added = []
+        for p in paths:
+            src = Path(p)
+            dst = PACKAGES_DIR / src.name
+            shutil.copyfile(src, dst)
+            added.append(src.name)
+        self.update_pkg_label()
+        log(f"[分发] 已导入 {len(added)} 个包: {', '.join(added)}")
+        QMessageBox.information(self, "导入完成", f"已加入 packages：\n" + "\n".join(added))
+
+    def save_log(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "保存日志", str(DATA_DIR / "TrollDeploy.log"), "文本日志 (*.log *.txt)")
+        if not path:
+            return
+        Path(path).write_text(self.txt_log.toPlainText(), encoding="utf-8")
+        log(f"[日志] 已保存 {path}")
 
     def open_packages_dir(self) -> None:
         import subprocess
