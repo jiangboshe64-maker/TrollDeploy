@@ -32,6 +32,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -470,34 +471,89 @@ class PackageHandler(SimpleHTTPRequestHandler):
 
 
 class PackageServer:
-    """HTTP 服务包装：支持启动/停止，端口被占用时给出明确报错。"""
+    """HTTP 服务包装：绑定成功 + 线程存活 + 实测可连接，三者齐备才算启动成功。
+
+    只有启动成功后才会写入 self._url；界面上的地址标签、二维码、复制链接
+    全部读这一份快照，未启动（或启动失败）时一律为空，天然杜绝提前生成二维码。
+    """
 
     def __init__(self, port: int = 8000) -> None:
         self.port = port
         self.httpd: Optional[ThreadingHTTPServer] = None
         self.thread: Optional[threading.Thread] = None
+        self._url: str = ""
+
+    @staticmethod
+    def _format_url(port: int) -> str:
+        ips = get_lan_ips()
+        host = ips[0] if ips else "127.0.0.1"
+        return f"http://{host}:{port}/"
 
     def start(self) -> str:
         if self.httpd:
             return self.url()
-        self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), PackageHandler)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name="pkg-http")
-        self.thread.start()
-        log(f"[HTTP] 分发服务已启动: {self.url()}（packages: {PACKAGES_DIR}）")
-        return self.url()
+        httpd: Optional[ThreadingHTTPServer] = None
+        thread: Optional[threading.Thread] = None
+        try:
+            httpd = ThreadingHTTPServer(("0.0.0.0", self.port), PackageHandler)
+            bound_port = int(httpd.server_address[1])
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="pkg-http")
+            thread.start()
+            # 探活：线程还活着且本机能真实建立 TCP 连接，才认定启动成功
+            self._wait_until_serving(thread, bound_port)
+        except Exception:
+            # 启动失败必须回收半成品：不能留下 httpd/线程，否则界面会误判为已启动而提前生成二维码
+            if httpd is not None:
+                if thread is not None and thread.is_alive():
+                    try:
+                        httpd.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+            raise
+        # 全部成功后才对外暴露状态
+        self.httpd = httpd
+        self.thread = thread
+        self.port = bound_port
+        self._url = self._format_url(bound_port)
+        log(f"[HTTP] 分发服务已启动: {self._url}（packages: {PACKAGES_DIR}）")
+        return self._url
+
+    @staticmethod
+    def _wait_until_serving(thread: threading.Thread, port: int, timeout: float = 2.0) -> None:
+        """轮询直到服务可连接；超时或线程提前退出抛异常，由 start() 回滚。"""
+        deadline = time.monotonic() + timeout
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            if not thread.is_alive():
+                raise RuntimeError("分发服务线程意外退出")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                    return
+            except OSError as e:
+                last_err = e
+                time.sleep(0.05)
+        raise RuntimeError(f"端口 {port} 未就绪: {last_err}")
 
     def stop(self) -> None:
-        if self.httpd:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-            self.httpd = None
-            self.thread = None
+        httpd = self.httpd
+        # 先清状态再关服务：关闭过程中界面刷新也不会再认为服务在运行
+        self.httpd = None
+        self.thread = None
+        self._url = ""
+        if httpd:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
             log("[HTTP] 分发服务已停止")
 
     def url(self) -> str:
-        ips = get_lan_ips()
-        host = ips[0] if ips else "127.0.0.1"
-        return f"http://{host}:{self.port}/"
+        """返回启动成功时快照的访问地址；未启动/启动失败返回空串（调用方据此不生成二维码）。"""
+        return self._url
 
 
 # ---------------------------------------------------------------------------
@@ -1005,10 +1061,12 @@ class MainWindow(QMainWindow):
         self.update_server_url_label()
 
     def update_server_url_label(self) -> None:
-        url = self.server.url() if self.server.httpd else ""
+        # url() 仅在服务启动成功后才有值；未启动/启动失败返回空串
+        url = self.server.url()
         self.lbl_server_url.setText(
             f"手机访问地址：{url}" if url else "手机访问地址：未启动（点「启动分发服务」）"
         )
+        # 二维码与地址同源：只认启动成功后的地址，没有地址就清空二维码
         self.update_qr(url)
 
     def update_qr(self, url: str = "") -> None:
@@ -1392,27 +1450,45 @@ class MainWindow(QMainWindow):
     # --- 分发服务与包管理 ---
 
     def toggle_server(self) -> None:
+        err: Optional[Exception] = None
+        started_url = ""
         if self.server.httpd:
             self.server.stop()
             self.btn_server.setText("启动分发服务")
             self.btn_server.setObjectName("success")
+            self.ed_port.setEnabled(True)
         else:
+            # 启动过程（含探活）期间禁用按钮并显示等待光标，避免重复点击/误操作
+            self.btn_server.setEnabled(False)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 self.server.port = self.ed_port.value()
-                url = self.server.start()
+                started_url = self.server.start()
+            except Exception as e:
+                err = e
+            finally:
+                QApplication.restoreOverrideCursor()
+                self.btn_server.setEnabled(True)
+            if err is None and started_url:
                 self.btn_server.setText("停止分发服务")
                 self.btn_server.setObjectName("danger")
-                QMessageBox.information(self, "分发服务已启动",
-                                        f"手机连同一 Wi-Fi，直接扫右侧二维码进入分发页：\n{url}\n\n"
-                                        "首次使用需在 TrollStore 设置里开启 URL Scheme Enabled 并 Rebuild Now")
-            except Exception as e:
+                # 运行期间锁定端口：避免地址/二维码与实际监听端口对不上
+                self.ed_port.setEnabled(False)
+            else:
                 self.btn_server.setObjectName("success")
-                QMessageBox.critical(self, "启动失败", f"端口 {self.ed_port.value()} 可能被占用: {e}")
+                self.ed_port.setEnabled(True)
         # Qt 的 objectName 变更后需重新 polish 才会应用新的选择器样式
         self.btn_server.style().unpolish(self.btn_server)
         self.btn_server.style().polish(self.btn_server)
+        # 先刷新地址与二维码（仅启动成功才有值），再弹提示框，弹框期间右侧二维码已是最终状态
         self.update_server_url_label()
         self._render_table()
+        if started_url:
+            QMessageBox.information(self, "分发服务已启动",
+                                    f"手机连同一 Wi-Fi，直接扫右侧二维码进入分发页：\n{started_url}\n\n"
+                                    "首次使用需在 TrollStore 设置里开启 URL Scheme Enabled 并 Rebuild Now")
+        elif err is not None:
+            QMessageBox.critical(self, "启动失败", f"端口 {self.ed_port.value()} 可能被占用: {err}")
 
     def open_server_page(self) -> None:
         if not self.server.httpd:
