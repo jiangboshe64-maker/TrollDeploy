@@ -60,7 +60,7 @@ sys.path.insert(0, str(DATA_DIR / "backend"))
 
 import requests  # noqa: E402
 from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QFont, QTextCursor  # noqa: E402
+from PySide6.QtGui import QFont, QFontDatabase, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
     QApplication,
@@ -97,6 +97,163 @@ except FileExistsError:
 TROLLFOOLS_RELEASE_API = "https://api.github.com/repos/Lessica/TrollFools/releases/latest"
 
 # ---------------------------------------------------------------------------
+# 跨平台 UI 字体与配色（Windows 文字可见性加固）
+#
+# 这里刻意不依赖 Menlo / PingFang 等 macOS 专属字体：Windows 上缺失时 Qt 回退
+# 到不含中文的默认等宽字体，会导致日志和标签显示为空白或方框。
+# 全局 stylesheet 使用逗号分隔的字体栈，Qt 会依次挑选系统中已安装的字体。
+# ---------------------------------------------------------------------------
+
+UI_FONT_STACK = (
+    '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", '
+    '"Noto Sans CJK SC", "SimHei", "Segoe UI", sans-serif'
+)
+
+APP_STYLESHEET = f"""
+* {{
+    font-family: {UI_FONT_STACK};
+    font-size: 13px;
+    color: #1f2329;
+}}
+QMainWindow, QDialog, QMenu {{
+    background: #f5f6f8;
+}}
+QGroupBox {{
+    background: #ffffff;
+    border: 1px solid #e5e6eb;
+    border-radius: 6px;
+    margin-top: 14px;
+    padding: 12px 10px 10px 10px;
+    font-weight: 600;
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+    color: #1f2329;
+}}
+QPushButton {{
+    background: #f2f3f5;
+    color: #1f2329;
+    border: 1px solid #c9cdd4;
+    border-radius: 4px;
+    padding: 6px 12px;
+    min-height: 22px;
+}}
+QPushButton:hover {{ background: #e5e6eb; }}
+QPushButton:pressed {{ background: #d9dce1; }}
+QPushButton:disabled {{
+    background: #f2f3f5;
+    color: #5f6773;
+    border: 1px solid #e5e6eb;
+}}
+QPushButton#primary {{
+    background: #165dff;
+    color: #ffffff;
+    border: 1px solid #165dff;
+    font-weight: 600;
+}}
+QPushButton#primary:hover {{ background: #0e4ce0; }}
+QPushButton#primary:disabled {{
+    background: #c6d9ff;
+    color: #1f2329;
+    border: 1px solid #c6d9ff;
+}}
+QPushButton#success {{
+    background: #187b2c;
+    color: #ffffff;
+    border: 1px solid #187b2c;
+    font-weight: 600;
+}}
+QPushButton#success:hover {{ background: #0f6b24; }}
+QPushButton#success:disabled {{
+    background: #b7ebc6;
+    color: #1f2329;
+    border: 1px solid #b7ebc6;
+}}
+QPushButton#danger {{
+    background: #d93636;
+    color: #ffffff;
+    border: 1px solid #d93636;
+    font-weight: 600;
+}}
+QPushButton#danger:hover {{ background: #c9302c; }}
+QPushButton#danger:disabled {{
+    background: #fbd0cd;
+    color: #1f2329;
+    border: 1px solid #fbd0cd;
+}}
+QLineEdit, QSpinBox, QComboBox {{
+    background: #ffffff;
+    color: #1f2329;
+    border: 1px solid #c9cdd4;
+    border-radius: 4px;
+    padding: 4px 6px;
+    min-height: 22px;
+    selection-background-color: #165dff;
+    selection-color: #ffffff;
+}}
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{
+    background: #f2f3f5;
+    color: #4e5969;
+}}
+QTableWidget {{
+    background: #ffffff;
+    color: #1f2329;
+    alternate-background-color: #fafbfc;
+    gridline-color: #e5e6eb;
+    border: 1px solid #e5e6eb;
+}}
+QHeaderView::section {{
+    background: #f2f3f5;
+    color: #1f2329;
+    font-weight: 600;
+    border: 0;
+    border-bottom: 1px solid #c9cdd4;
+    padding: 5px 6px;
+}}
+QTextEdit {{
+    background: #ffffff;
+    color: #1f2329;
+    border: 1px solid #e5e6eb;
+}}
+QCheckBox {{ color: #1f2329; }}
+QProgressBar {{
+    background: #f2f3f5;
+    color: #1f2329;
+    border: 1px solid #e5e6eb;
+    border-radius: 4px;
+    text-align: center;
+}}
+QProgressBar::chunk {{ background: #165dff; }}
+QMenu::item {{ padding: 6px 22px; color: #1f2329; }}
+QMenu::item:selected {{ background: #165dff; color: #ffffff; }}
+QToolTip {{ background: #1f2329; color: #ffffff; border: none; padding: 5px; }}
+"""
+
+
+def apply_ui_font(app: QApplication) -> str:
+    """按平台挑选可用的中文字体并统一应用，保证 Windows 上标签/弹窗文字清晰可见。"""
+    candidates = {
+        "win32": ["Microsoft YaHei", "SimHei", "SimSun", "Segoe UI"],
+        "darwin": ["PingFang SC", "Hiragino Sans GB", "Heiti SC", "Arial Unicode MS"],
+    }.get(sys.platform, ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans"])
+    installed = set(QFontDatabase().families())
+    chosen = next((f for f in candidates if f in installed), None)
+    if chosen is None:
+        chosen = QFont().family()
+    font = QFont(chosen, 9)  # 9pt 在 Windows 125%/150% 缩放下仍清晰可读
+    font.setStyleHint(QFont.SansSerif)
+    app.setFont(font)
+    # 把当前平台已安装的字体排到最前，避免 Qt 启动时扫描缺失字体别名
+    stack = [f'"{chosen}"']
+    stack += [f'"{f}"' for f in candidates if f in installed and f != chosen]
+    stack.append("sans-serif")
+    app.setStyleSheet(APP_STYLESHEET.replace(UI_FONT_STACK, ", ".join(stack)))
+    return chosen
+
+
+# ---------------------------------------------------------------------------
 # 日志广播（HTTP 线程 / 工作线程 -> 主线程 UI）
 # ---------------------------------------------------------------------------
 
@@ -110,7 +267,14 @@ BUS = LogBus()
 def log(msg: str) -> None:
     """线程安全地输出一行日志：控制台 + GUI 日志面板。"""
     line = f"[{backend.now_str()}] {msg}"
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        # Windows GBK 控制台无法输出某些字符时降级为 ASCII，绝不影响 GUI 日志面板
+        try:
+            print(line.encode("ascii", errors="replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
     BUS.message.emit(line)
 
 
@@ -216,18 +380,18 @@ def render_index(port: int) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>TrollDeploy 包分发</title>
 <style>
-body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f5f6f8;color:#1f2329;margin:0;padding:20px}}
-h1{{font-size:20px;margin:0 0 8px}} .sub{{color:#646a73;font-size:13px;margin-bottom:16px}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;background:#f5f6f8;color:#1f2329;margin:0;padding:20px}}
+h1{{font-size:20px;margin:0 0 8px}} .sub{{color:#4e5969;font-size:13px;margin-bottom:16px}}
 .warn{{background:#fff7e6;border:1px solid #ffd591;padding:12px 14px;border-radius:8px;font-size:13px;line-height:1.7;margin-bottom:18px}}
 .card{{background:#fff;border:1px solid #e5e6eb;border-radius:10px;padding:16px;margin-bottom:14px}}
 .fname{{font-size:16px;font-weight:600}} .size{{color:#8f959e;font-size:12px;font-weight:400;margin-left:8px}}
-.hint{{color:#646a73;font-size:13px;margin:6px 0 12px}}
+.hint{{color:#4e5969;font-size:13px;margin:6px 0 12px}}
 .row{{display:flex;align-items:center;gap:14px;flex-wrap:wrap}}
 .btn{{display:inline-block;background:#165dff;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;font-size:14px;font-weight:500}}
-.btn-sub{{background:#00b42a}} .qr{{width:96px;height:96px;border:1px solid #e5e6eb;border-radius:4px}}
+.btn-sub{{background:#187b2c}} .qr{{width:96px;height:96px;border:1px solid #e5e6eb;border-radius:4px}}
 .url{{color:#8f959e;font-size:11px;word-break:break-all;margin-top:10px}}
 .empty{{background:#fff;border:1px dashed #c9cdd4;border-radius:10px;padding:28px;text-align:center;color:#8f959e}}
-ul{{margin:6px 0 0;padding-left:20px;font-size:12px;color:#646a73}}
+ul{{margin:6px 0 0;padding-left:20px;font-size:12px;color:#4e5969}}
 </style></head><body>
 <h1>TrollDeploy 包分发</h1>
 <div class="sub">手机需与电脑连同一个 Wi-Fi / 局域网</div>
@@ -500,7 +664,13 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("TrollDeploy — 批量安装 TrollStore / 分发 TrollFools")
-        self.resize(1280, 860)
+        # Windows 笔记本常见 1366x768 / 高 DPI 缩放，窗口按可用屏幕自适应，避免底部内容被裁切
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        w = min(1280, max(1180, (avail.width() - 40) if avail else 1280))
+        h = min(860, max(740, (avail.height() - 60) if avail else 860))
+        self.resize(w, h)
+        self.setMinimumSize(1180, 740)
         self.server = PackageServer(8000)
         self.scan_worker: Optional[QThread] = None
         self.install_worker: Optional[InstallWorker] = None
@@ -528,7 +698,10 @@ class MainWindow(QMainWindow):
         self.lbl_helper = QLabel()
         self.btn_refresh_helper = QPushButton("更新 Helper")
         self.btn_refresh_helper.setToolTip("从 GitHub 重新下载 PersistenceHelper_Embedded")
-        self.lbl_lan = QLabel(f"局域网 IP: {', '.join(get_lan_ips()) or '未检测到'}")
+        ips = get_lan_ips()
+        self.lbl_lan = QLabel(f"局域网 IP: {ips[0] if ips else '未检测到'}")
+        if len(ips) > 1:
+            self.lbl_lan.setToolTip("全部网卡地址：\n" + "\n".join(ips))
         self.btn_guide = QPushButton("操作指引")
         top.addWidget(self.lbl_helper)
         top.addWidget(self.btn_refresh_helper)
@@ -545,13 +718,17 @@ class MainWindow(QMainWindow):
                      "③ 手机点 Install TrollStore + Persistence Helper",
                      "④ 启动分发服务装包 / TrollFools 注入 dylib"):
             lbl = QLabel(text)
+            lbl.setProperty("raw_text", text)
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("background:#f2f3f5;color:#646a73;padding:5px 8px;border-radius:4px;font-size:12px")
+            lbl.setStyleSheet(
+                "background:#f2f3f5;color:#4e5969;padding:5px 8px;"
+                "border-radius:4px;font-size:13px"
+            )
             step_row.addWidget(lbl, stretch=1)
             self.step_labels.append(lbl)
         v.addLayout(step_row)
         self.lbl_stats = QLabel("统计：加载中 ...")
-        self.lbl_stats.setStyleSheet("color:#1f2329;font-size:12px")
+        self.lbl_stats.setStyleSheet("color:#1f2329;font-size:13px;font-weight:600")
         v.addWidget(self.lbl_stats)
 
         # 设备表
@@ -601,9 +778,13 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for c in range(1, len(COLUMNS)):
             self.table.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(0, 260)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        # 保证在 1366x768 笔记本上也能同时看到多行设备，不被日志区挤成一行
+        self.table.setMinimumHeight(175)
         tbl_v.addWidget(self.table)
-        v.addWidget(tbl_box, stretch=3)
+        v.addWidget(tbl_box, stretch=4)
 
         # 操作区：左右两栏
         ops = QHBoxLayout()
@@ -623,7 +804,7 @@ class MainWindow(QMainWindow):
         form.addRow("", self.chk_dry_run)
         btn_row = QHBoxLayout()
         self.btn_install_sel = QPushButton("安装选中")
-        self.btn_install_sel.setStyleSheet("background:#165dff;color:white;padding:7px")
+        self.btn_install_sel.setObjectName("primary")
         self.btn_install_all = QPushButton("安装全部待处理")
         self.btn_stop_install = QPushButton("停止")
         self.btn_stop_install.setEnabled(False)
@@ -640,7 +821,7 @@ class MainWindow(QMainWindow):
         self.ed_port.setRange(1024, 65535)
         self.ed_port.setValue(8000)
         self.btn_server = QPushButton("启动分发服务")
-        self.btn_server.setStyleSheet("background:#00b42a;color:white;padding:7px")
+        self.btn_server.setObjectName("success")
         port_row.addWidget(self.ed_port)
         port_row.addWidget(self.btn_server)
         port_row.addStretch()
@@ -665,11 +846,11 @@ class MainWindow(QMainWindow):
 
         self.lbl_server_url = QLabel("手机访问地址：未启动")
         self.lbl_server_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_server_url.setStyleSheet("color:#165dff;font-weight:600;font-size:12px")
+        self.lbl_server_url.setStyleSheet("color:#0b4fd9;font-weight:600;font-size:13px")
         self.lbl_pkg_check = QLabel()
         self.lbl_pkg = QLabel()
         self.lbl_pkg.setWordWrap(True)
-        self.lbl_pkg.setStyleSheet("color:#646a73;font-size:12px")
+        self.lbl_pkg.setStyleSheet("color:#4e5969;font-size:13px")
         dist_v.addWidget(self.lbl_server_url)
         dist_v.addWidget(self.lbl_pkg_check)
         dist_v.addWidget(self.lbl_pkg)
@@ -692,10 +873,10 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
-        self.txt_log.setFont(QFont("Menlo", 10))
+        # 不再指定 Menlo（macOS 专属，Windows 缺失时中文可能不显示），继承全局中文字体栈
         log_v.addWidget(self.progress)
         log_v.addWidget(self.txt_log)
-        v.addWidget(log_box, stretch=2)
+        v.addWidget(log_box, stretch=1)
 
         # 信号绑定
         self.btn_refresh_helper.clicked.connect(self.refresh_helper)
@@ -871,10 +1052,15 @@ class MainWindow(QMainWindow):
                   cnt[backend.STAGE_DONE] > 0,
                   self.server.httpd is not None]
         for lbl, on in zip(self.step_labels, active):
+            raw = str(lbl.property("raw_text") or lbl.text().lstrip("✓ "))
+            lbl.setText(("✓ " + raw) if on else raw)
+            # 深绿字配浅绿底，Windows 上对比度足够，不会像亮绿字那样看起来像空白
             lbl.setStyleSheet(
-                "background:#e8ffea;color:#00b42a;padding:5px 8px;border-radius:4px;font-size:12px;font-weight:600"
+                "background:#e8ffea;color:#0e7a2f;padding:5px 8px;border-radius:4px;"
+                "font-size:13px;font-weight:600"
                 if on else
-                "background:#f2f3f5;color:#646a73;padding:5px 8px;border-radius:4px;font-size:12px"
+                "background:#f2f3f5;color:#4e5969;padding:5px 8px;"
+                "border-radius:4px;font-size:13px"
             )
 
     def on_item_changed(self, item: QTableWidgetItem) -> None:
@@ -1055,18 +1241,22 @@ class MainWindow(QMainWindow):
         if self.server.httpd:
             self.server.stop()
             self.btn_server.setText("启动分发服务")
-            self.btn_server.setStyleSheet("background:#00b42a;color:white;padding:7px")
+            self.btn_server.setObjectName("success")
         else:
             try:
                 self.server.port = self.ed_port.value()
                 url = self.server.start()
                 self.btn_server.setText("停止分发服务")
-                self.btn_server.setStyleSheet("background:#f53f3f;color:white;padding:7px")
+                self.btn_server.setObjectName("danger")
                 QMessageBox.information(self, "分发服务已启动",
                                         f"手机连同一 Wi-Fi，Safari 打开：\n{url}\n\n"
                                         "首次使用需在 TrollStore 设置里开启 URL Scheme Enabled 并 Rebuild Now")
             except Exception as e:
+                self.btn_server.setObjectName("success")
                 QMessageBox.critical(self, "启动失败", f"端口 {self.ed_port.value()} 可能被占用: {e}")
+        # Qt 的 objectName 变更后需重新 polish 才会应用新的选择器样式
+        self.btn_server.style().unpolish(self.btn_server)
+        self.btn_server.style().polish(self.btn_server)
         self.update_server_url_label()
         self._render_table()
 
@@ -1218,10 +1408,18 @@ def hide_console_on_windows() -> None:
 
 def main() -> int:
     hide_console_on_windows()
+    # Windows 控制台默认代码页可能是 GBK，强制 UTF-8 避免中文日志 print 抛异常中断线程
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    font_family = apply_ui_font(app)
     try:
         win = MainWindow()
+        win.append_log(f"[{backend.now_str()}] UI 字体: {font_family}（跨平台中文栈已启用）")
         win.show()
     except Exception as e:
         # 避免 GUI 初始化失败时用户只看到一个空 cmd 窗口、看不到原因
