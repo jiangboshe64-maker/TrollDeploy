@@ -1,7 +1,8 @@
-# PyInstaller 构建产物
+# PyInstaller 构建产物（TrollDeploy.spec 是手写配置，需要入库）
 build/
 dist/
 *.spec
+!TrollDeploy.spec
 
 # Python / macOS
 __pycache__/

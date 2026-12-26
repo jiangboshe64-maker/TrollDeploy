@@ -33,27 +33,7 @@ echo [2/3] PyInstaller 打包 TrollDeploy.exe ...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-python -m PyInstaller --noconfirm --clean --onefile --console ^
-    --name TrollDeploy ^
-    --paths backend ^
-    --add-data "backend;backend" ^
-    --hidden-import=PySide6.QtCore ^
-    --hidden-import=PySide6.QtGui ^
-    --hidden-import=PySide6.QtWidgets ^
-    --hidden-import=sparserestore ^
-    --hidden-import=sparserestore.backup ^
-    --hidden-import=sparserestore.mbdb ^
-    --hidden-import=trollstore_bulk ^
-    --hidden-import=pymobiledevice3.lockdown ^
-    --hidden-import=pymobiledevice3.usbmux ^
-    --hidden-import=pymobiledevice3.services.mobilebackup2 ^
-    --hidden-import=pymobiledevice3.services.installation_proxy ^
-    --hidden-import=pymobiledevice3.services.diagnostics ^
-    --hidden-import=qrcode ^
-    --hidden-import=qrcode.image.pil ^
-    --hidden-import=PIL.Image ^
-    --hidden-import=PIL.ImageDraw ^
-    troll_deploy.py
+python -m PyInstaller --noconfirm --clean TrollDeploy.spec
 if errorlevel 1 (
     echo [ERROR] 打包失败，请查看上方 PyInstaller 日志
     pause

@@ -30,30 +30,10 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Build TrollDeploy.exe with PyInstaller
-        # 参数与本地 build.bat 保持一致：--paths backend 收集模块，
-        # --add-data "backend;backend" 作为兜底源码放进 _MEIPASS/backend
+        # 参数统一放在 TrollDeploy.spec：复制 dist-info 元数据（修 pyimg4 PackageNotFoundError）
+        # 与 collect_submodules 都在里面，与本地 build.bat 跑同一条命令
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --console `
-            --name TrollDeploy `
-            --paths backend `
-            --add-data "backend;backend" `
-            --hidden-import=PySide6.QtCore `
-            --hidden-import=PySide6.QtGui `
-            --hidden-import=PySide6.QtWidgets `
-            --hidden-import=sparserestore `
-            --hidden-import=sparserestore.backup `
-            --hidden-import=sparserestore.mbdb `
-            --hidden-import=trollstore_bulk `
-            --hidden-import=pymobiledevice3.lockdown `
-            --hidden-import=pymobiledevice3.usbmux `
-            --hidden-import=pymobiledevice3.services.mobilebackup2 `
-            --hidden-import=pymobiledevice3.services.installation_proxy `
-            --hidden-import=pymobiledevice3.services.diagnostics `
-            --hidden-import=qrcode `
-            --hidden-import=qrcode.image.pil `
-            --hidden-import=PIL.Image `
-            --hidden-import=PIL.ImageDraw `
-            troll_deploy.py
+          python -m PyInstaller --noconfirm --clean TrollDeploy.spec
 
       - name: Verify artifact
         shell: pwsh
