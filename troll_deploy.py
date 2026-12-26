@@ -30,6 +30,7 @@ import html
 import io
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -333,6 +334,50 @@ def get_lan_ips() -> list[str]:
         return (3, ip)
 
     return sorted(ips, key=priority)
+
+
+def qrcode_missing_hint() -> str:
+    """缺少 qrcode 依赖时给用户的可执行提示（区分打包 exe 与源码运行）。"""
+    if getattr(sys, "frozen", False):
+        return '缺少 qrcode 依赖，请重新下载最新 TrollDeploy.exe'
+    return f'缺少 qrcode 依赖，请执行: "{sys.executable}" -m pip install "qrcode[pil]"'
+
+
+def ensure_qr_dependency() -> bool:
+    """启动时预检二维码依赖；源码运行时缺失则用当前解释器尝试自动补装 qrcode[pil]。
+
+    背景：macOS 上不同终端/启动方式命中的 python3 可能不同（如 /usr/bin/python3 与
+    pyenv/conda 各有一套 site-packages），容易出现 PySide6 有而 qrcode 没有的情况；
+    在真正需要生成二维码之前先补齐，避免点了「启动分发服务」才发现二维码出不来。
+    """
+    try:
+        import qrcode  # noqa: F401
+        return True
+    except Exception as e:
+        log(f"[启动] 当前解释器缺少 qrcode（{e}）: {sys.executable}")
+    if getattr(sys, "frozen", False):
+        log("[启动] 打包环境缺少 qrcode，请重新构建 exe（build.bat 已带 qrcode hidden-import）")
+        return False
+    log("[启动] 尝试自动安装 qrcode[pil] ...")
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "qrcode[pil]"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception as e:
+        log(f"[启动] qrcode 自动安装异常: {e}")
+        return False
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+        log("[启动] qrcode 自动安装失败: " + " | ".join(tail))
+        return False
+    try:
+        import qrcode  # noqa: F401
+        log("[启动] qrcode 已安装，二维码功能可用")
+        return True
+    except Exception as e:
+        log(f"[启动] qrcode 安装后仍无法导入: {e}")
+        return False
 
 
 def make_qr_png_bytes(text: str) -> bytes:
@@ -1089,6 +1134,10 @@ class MainWindow(QMainWindow):
                     self.btn_save_qr.setEnabled(True)
                 else:
                     self.lbl_qr_hint.setText("二维码生成失败\n请手动输入上方地址")
+            except ImportError as e:
+                log(f"[分发] 二维码生成失败: {e}；{qrcode_missing_hint()}")
+                self.lbl_qr.setObjectName("qr_placeholder")
+                self.lbl_qr_hint.setText("缺少 qrcode 依赖\n请手动输入上方地址")
             except Exception as e:
                 log(f"[分发] 二维码生成失败: {e}")
                 self.lbl_qr_hint.setText("二维码生成失败\n请手动输入上方地址")
@@ -1599,6 +1648,7 @@ def run_cli(argv: list[str]) -> int:
     args, rest = parser.parse_known_args(argv)
 
     if args.cli == "serve":
+        ensure_qr_dependency()  # 分发页里的二维码同样依赖 qrcode
         srv = PackageServer(args.port)
         url = srv.start()
         print(f"分发页: {url}")
@@ -1646,6 +1696,7 @@ def main() -> int:
             pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    ensure_qr_dependency()
     font_family = apply_ui_font(app)
     try:
         win = MainWindow()
