@@ -16,4 +16,4 @@ PersistenceHelper_Embedded.tmp
 packages/*.ipa
 packages/*.tipa
 packages/*.dylib
-ui-preview.*
+ui-preview*
