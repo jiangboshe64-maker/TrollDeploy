@@ -50,6 +50,9 @@ python -m PyInstaller --noconfirm --clean --onefile --console ^
     --hidden-import=pymobiledevice3.services.installation_proxy ^
     --hidden-import=pymobiledevice3.services.diagnostics ^
     --hidden-import=qrcode ^
+    --hidden-import=qrcode.image.pil ^
+    --hidden-import=PIL.Image ^
+    --hidden-import=PIL.ImageDraw ^
     troll_deploy.py
 if errorlevel 1 (
     echo [ERROR] 打包失败，请查看上方 PyInstaller 日志

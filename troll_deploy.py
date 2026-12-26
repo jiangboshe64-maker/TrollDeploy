@@ -59,15 +59,17 @@ if getattr(sys, "frozen", False):
 sys.path.insert(0, str(DATA_DIR / "backend"))
 
 import requests  # noqa: E402
-from PySide6.QtCore import QObject, QThread, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QFont, QFontDatabase, QTextCursor  # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QThread, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtGui import QFont, QFontDatabase, QPixmap, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -229,6 +231,19 @@ QProgressBar::chunk {{ background: #165dff; }}
 QMenu::item {{ padding: 6px 22px; color: #1f2329; }}
 QMenu::item:selected {{ background: #165dff; color: #ffffff; }}
 QToolTip {{ background: #1f2329; color: #ffffff; border: none; padding: 5px; }}
+QFrame#qr_card {{
+    background: #ffffff;
+    border: 1px solid #c9cdd4;
+    border-radius: 6px;
+}}
+QLabel#qr_caption {{ color: #1f2329; font-weight: 600; }}
+QLabel#qr_placeholder {{
+    background: #f2f3f5;
+    color: #4e5969;
+    border: 1px dashed #c9cdd4;
+    border-radius: 4px;
+}}
+QLabel#qr_hint {{ color: #4e5969; font-size: 12px; }}
 """
 
 
@@ -319,18 +334,42 @@ def get_lan_ips() -> list[str]:
     return sorted(ips, key=priority)
 
 
+def make_qr_png_bytes(text: str) -> bytes:
+    """生成二维码 PNG 字节；桌面 UI 与手机分发页共用同一套生成逻辑。"""
+    import qrcode
+
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=2,
+    )
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def make_qr_data_uri(text: str) -> str:
     """生成二维码 data URI；没装 qrcode 时静默降级为纯链接。"""
     try:
         import base64
-        import qrcode
 
-        img = qrcode.make(text)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        return "data:image/png;base64," + base64.b64encode(make_qr_png_bytes(text)).decode("ascii")
     except Exception:
         return ""
+
+
+def make_qr_pixmap(text: str, size: int = 132) -> Optional[QPixmap]:
+    """生成供 Qt 界面显示的二维码像素图；失败时返回 None 由界面降级为文字提示。"""
+    try:
+        pix = QPixmap()
+        if not pix.loadFromData(make_qr_png_bytes(text), "PNG"):
+            return None
+        return pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    except Exception:
+        return None
 
 
 def render_index(port: int) -> str:
@@ -677,6 +716,7 @@ class MainWindow(QMainWindow):
         self.fetch_worker: Optional[QThread] = None
         self.device_rows: dict[str, dict[str, str]] = {}
         self.checked_udids: set[str] = set()
+        self._qr_png = b""
         self._build_ui()
         BUS.message.connect(self.append_log)
         self.auto_timer = QTimer(self)
@@ -782,7 +822,7 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(30)
         # 保证在 1366x768 笔记本上也能同时看到多行设备，不被日志区挤成一行
-        self.table.setMinimumHeight(175)
+        self.table.setMinimumHeight(145)
         tbl_v.addWidget(self.table)
         v.addWidget(tbl_box, stretch=4)
 
@@ -814,7 +854,11 @@ class MainWindow(QMainWindow):
         ops.addWidget(box_install, stretch=1)
 
         box_dist = QGroupBox("② 分发 TrollFools / TouchDemo / dylib（手机点一下）")
-        dist_v = QVBoxLayout(box_dist)
+        dist_outer = QHBoxLayout(box_dist)
+        dist_outer.setContentsMargins(0, 0, 0, 0)
+        dist_v = QVBoxLayout()
+        dist_v.setContentsMargins(0, 0, 0, 0)
+        dist_v.setSpacing(2)
         port_row = QHBoxLayout()
         port_row.addWidget(QLabel("端口:"))
         self.ed_port = QSpinBox()
@@ -839,23 +883,55 @@ class MainWindow(QMainWindow):
         btn_row3 = QHBoxLayout()
         self.btn_open_page = QPushButton("在电脑打开分发页")
         self.btn_copy_scheme = QPushButton("复制一键安装链接")
-        for b in (self.btn_open_page, self.btn_copy_scheme):
+        self.btn_save_qr = QPushButton("保存二维码")
+        self.btn_save_qr.setEnabled(False)
+        for b in (self.btn_open_page, self.btn_copy_scheme, self.btn_save_qr):
             btn_row3.addWidget(b)
         btn_row3.addStretch()
         dist_v.addLayout(btn_row3)
 
         self.lbl_server_url = QLabel("手机访问地址：未启动")
         self.lbl_server_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_server_url.setMaximumHeight(18)
         self.lbl_server_url.setStyleSheet("color:#0b4fd9;font-weight:600;font-size:13px")
         self.lbl_pkg_check = QLabel()
+        self.lbl_pkg_check.setMaximumHeight(18)
         self.lbl_pkg = QLabel()
         self.lbl_pkg.setWordWrap(True)
+        self.lbl_pkg.setMaximumHeight(18)
         self.lbl_pkg.setStyleSheet("color:#4e5969;font-size:13px")
         dist_v.addWidget(self.lbl_server_url)
         dist_v.addWidget(self.lbl_pkg_check)
         dist_v.addWidget(self.lbl_pkg)
         dist_v.addStretch()
-        ops.addWidget(box_dist, stretch=1)
+        dist_outer.addLayout(dist_v, stretch=1)
+
+        # 二维码卡片：服务启动后直接扫码进入分发页，无需手输 IP
+        qr_card = QFrame()
+        qr_card.setObjectName("qr_card")
+        qr_card.setFixedWidth(156)
+        qr_card.setMinimumHeight(168)
+        qr_v = QVBoxLayout(qr_card)
+        qr_v.setContentsMargins(6, 6, 6, 6)
+        qr_v.setSpacing(3)
+        self.lbl_qr_caption = QLabel("扫码进入分发页")
+        self.lbl_qr_caption.setObjectName("qr_caption")
+        self.lbl_qr_caption.setAlignment(Qt.AlignCenter)
+        self.lbl_qr = QLabel()
+        self.lbl_qr.setFixedSize(116, 116)
+        self.lbl_qr.setAlignment(Qt.AlignCenter)
+        self.lbl_qr.setObjectName("qr_placeholder")
+        self.lbl_qr.setCursor(Qt.PointingHandCursor)
+        self.lbl_qr.setToolTip("点击放大二维码（需先启动分发服务）")
+        self.lbl_qr_hint = QLabel("启动分发服务后显示二维码")
+        self.lbl_qr_hint.setObjectName("qr_hint")
+        self.lbl_qr_hint.setAlignment(Qt.AlignCenter)
+        qr_v.addWidget(self.lbl_qr_caption)
+        qr_v.addWidget(self.lbl_qr, alignment=Qt.AlignCenter)
+        qr_v.addWidget(self.lbl_qr_hint)
+        qr_v.addStretch()
+        dist_outer.addWidget(qr_card)
+        ops.addWidget(box_dist, stretch=2)
         v.addLayout(ops)
 
         # 日志
@@ -903,6 +979,8 @@ class MainWindow(QMainWindow):
         self.btn_open_pkg.clicked.connect(self.open_packages_dir)
         self.btn_copy_url.clicked.connect(self.copy_server_url)
         self.btn_copy_scheme.clicked.connect(self.copy_install_scheme)
+        self.lbl_qr.installEventFilter(self)
+        self.btn_save_qr.clicked.connect(self.save_qr)
         self.btn_clear_log.clicked.connect(lambda: self.txt_log.clear())
         self.btn_save_log.clicked.connect(self.save_log)
         self._update_helper_label()
@@ -927,10 +1005,85 @@ class MainWindow(QMainWindow):
         self.update_server_url_label()
 
     def update_server_url_label(self) -> None:
-        if self.server.httpd:
-            self.lbl_server_url.setText(f"手机访问地址：{self.server.url()}")
+        url = self.server.url() if self.server.httpd else ""
+        self.lbl_server_url.setText(
+            f"手机访问地址：{url}" if url else "手机访问地址：未启动（点「启动分发服务」）"
+        )
+        self.update_qr(url)
+
+    def update_qr(self, url: str = "") -> None:
+        """按当前分发地址刷新二维码；未启动或缺少 qrcode 时降级为文字提示。"""
+        self._qr_png = b""
+        self.lbl_qr.setPixmap(QPixmap())
+        self.btn_save_qr.setEnabled(False)
+        if url:
+            try:
+                png = make_qr_png_bytes(url)
+                pix = QPixmap()
+                if pix.loadFromData(png, "PNG"):
+                    self._qr_png = png
+                    self.lbl_qr.setPixmap(
+                        pix.scaled(110, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    )
+                    self.lbl_qr.setObjectName("qr_display")
+                    self.lbl_qr.setToolTip("点击放大二维码")
+                    self.lbl_qr_hint.setText("手机扫码直达分发页")
+                    self.btn_save_qr.setEnabled(True)
+                else:
+                    self.lbl_qr_hint.setText("二维码生成失败\n请手动输入上方地址")
+            except Exception as e:
+                log(f"[分发] 二维码生成失败: {e}")
+                self.lbl_qr_hint.setText("二维码生成失败\n请手动输入上方地址")
         else:
-            self.lbl_server_url.setText("手机访问地址：未启动（点「启动分发服务」）")
+            self.lbl_qr.setObjectName("qr_placeholder")
+            self.lbl_qr.setToolTip("启动分发服务后可点击放大二维码")
+            self.lbl_qr_hint.setText("启动分发服务后显示二维码")
+        self.lbl_qr.style().unpolish(self.lbl_qr)
+        self.lbl_qr.style().polish(self.lbl_qr)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.lbl_qr and event.type() == QEvent.MouseButtonPress and self._qr_png:
+            self.show_qr_large()
+            return True
+        return super().eventFilter(obj, event)
+
+    def show_qr_large(self) -> None:
+        """放大显示二维码，方便投屏或贴到工位给多台手机依次扫码。"""
+        if not self._qr_png:
+            return
+        pix = QPixmap()
+        if not pix.loadFromData(self._qr_png, "PNG"):
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("分发页二维码")
+        d = QVBoxLayout(dlg)
+        d.setContentsMargins(16, 14, 16, 14)
+        title = QLabel("手机连同一 Wi-Fi，用相机或 Safari 扫码进入分发页")
+        title.setAlignment(Qt.AlignCenter)
+        qr_lbl = QLabel()
+        qr_lbl.setPixmap(pix.scaled(300, 300, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        qr_lbl.setAlignment(Qt.AlignCenter)
+        url_lbl = QLabel(self.server.url())
+        url_lbl.setAlignment(Qt.AlignCenter)
+        url_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        url_lbl.setStyleSheet("color:#0b4fd9;font-weight:600")
+        btn = QPushButton("关闭")
+        btn.clicked.connect(dlg.accept)
+        for w in (title, qr_lbl, url_lbl, btn):
+            d.addWidget(w, alignment=Qt.AlignCenter)
+        dlg.exec()
+
+    def save_qr(self) -> None:
+        if not self._qr_png:
+            QMessageBox.information(self, "提示", "请先启动分发服务，再保存二维码")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存分发页二维码", str(DATA_DIR / "TrollDeploy-QR.png"), "PNG 图片 (*.png)"
+        )
+        if not path:
+            return
+        Path(path).write_bytes(self._qr_png)
+        log(f"[分发] 已保存二维码: {path}")
 
     def append_log(self, text: str) -> None:
         self.txt_log.append(text)
@@ -951,7 +1104,8 @@ class MainWindow(QMainWindow):
             "④ 分发装包：点「下载 TrollFools.tipa」并用「导入 IPA / dylib」加入 TouchDemo.ipa、libTTKAll.dylib，"
             "再点「启动分发服务」。\n"
             "   首次每台手机先在 TrollStore → Settings 打开 URL Scheme Enabled → Rebuild Now。\n"
-            "   手机连同一 Wi-Fi，Safari 打开上面的「手机访问地址」，点一键安装或扫码。\n\n"
+            "   手机连同一 Wi-Fi，直接扫右侧二维码即可进入分发页（也可点「保存二维码」打印贴工位）；\n"
+            "   进入分发页后点对应包的一键安装，或扫包上的二维码。\n\n"
             "⑤ 注入 dylib：手机上打开 TrollFools → 选 TikTok → 注入 libTTKAll.dylib → 强杀重启 TikTok。\n\n"
             "提示：设备表格支持右键单台操作；「自动刷新」可监听 USB 热插拔；日志可导出存档。",
         )
@@ -1249,7 +1403,7 @@ class MainWindow(QMainWindow):
                 self.btn_server.setText("停止分发服务")
                 self.btn_server.setObjectName("danger")
                 QMessageBox.information(self, "分发服务已启动",
-                                        f"手机连同一 Wi-Fi，Safari 打开：\n{url}\n\n"
+                                        f"手机连同一 Wi-Fi，直接扫右侧二维码进入分发页：\n{url}\n\n"
                                         "首次使用需在 TrollStore 设置里开启 URL Scheme Enabled 并 Rebuild Now")
             except Exception as e:
                 self.btn_server.setObjectName("success")

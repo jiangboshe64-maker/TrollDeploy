@@ -50,6 +50,9 @@ jobs:
             --hidden-import=pymobiledevice3.services.installation_proxy `
             --hidden-import=pymobiledevice3.services.diagnostics `
             --hidden-import=qrcode `
+            --hidden-import=qrcode.image.pil `
+            --hidden-import=PIL.Image `
+            --hidden-import=PIL.ImageDraw `
             troll_deploy.py
 
       - name: Verify artifact
