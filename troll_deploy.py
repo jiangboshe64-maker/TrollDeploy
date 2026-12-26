@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -418,6 +419,65 @@ def make_qr_pixmap(text: str, size: int = 132) -> Optional[QPixmap]:
         return None
 
 
+# Mach-O 文件头魔数：dylib 必须是这几种之一，防止把占位/误改的文本文件发到手机
+_MACHO_MAGICS = {
+    b"\xcf\xfa\xed\xfe",  # 64 位小端
+    b"\xce\xfa\xed\xfe",  # 32 位小端
+    b"\xfe\xed\xfa\xcf",  # 64 位大端
+    b"\xfe\xed\xfa\xce",  # 32 位大端
+    b"\xca\xfe\xba\xbe",  # 通用二进制（FAT）
+    b"\xbe\xba\xfe\xca",  # 通用二进制（FAT，小端序）
+}
+
+
+def ipa_problem(path: Path) -> Optional[str]:
+    """校验 IPA/tipa 是否具备 iOS 安装包结构（zip 根下必须有 Payload/<名称>.app/Info.plist）。
+
+    TrollStore 解包后会到 Payload 下找 *.app，找不到就弹
+    "Parse Error 301: Unable to locate app bundle inside the .IPA archive"。
+    常见触发原因：文件只是 2 字节占位符（"PK"）、下载不完整，或打包时多套了一层目录。
+    返回 None 表示结构正常；否则返回可直接展示给用户的原因文本。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return f"无法读取文件：{e}"
+    if size < 512:
+        return f"文件只有 {size} 字节，是占位文件或下载不完整"
+    if not zipfile.is_zipfile(path):
+        return "不是有效的 IPA（不是 ZIP 压缩包）"
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+    except (zipfile.BadZipFile, OSError) as e:
+        return f"IPA 压缩包损坏：{e}"
+    for name in names:
+        parts = name.lstrip("./").split("/")
+        # 只认最标准的 Payload/xxx.app/Info.plist，排除 __MACOSX 或多套一层的目录
+        if (len(parts) == 3 and parts[0] == "Payload"
+                and parts[1].lower().endswith(".app") and parts[2] == "Info.plist"):
+            return None
+    return "IPA 内缺少 Payload/xxx.app/Info.plist（打包目录层级不对）"
+
+
+def dylib_problem(path: Path) -> Optional[str]:
+    """校验 dylib 是否像真实的 Mach-O 动态库：防占位文件或误把 zip/文本改名后被下发。"""
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return f"无法读取文件：{e}"
+    if size < 1024:
+        return f"文件只有 {size} 字节，是占位文件或下载不完整"
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(4)
+    except OSError as e:
+        return f"无法读取文件：{e}"
+    if magic not in _MACHO_MAGICS:
+        return "不是有效的 Mach-O 动态库（文件头不对）"
+    return None
+
+
 def render_index(port: int) -> str:
     """渲染手机端分发页：列出 packages 目录下的 IPA/tipa/dylib，附一键安装与二维码。"""
     ips = get_lan_ips()
@@ -438,8 +498,22 @@ def render_index(port: int) -> str:
     for f in files:
         size_mb = f.stat().st_size / 1024 / 1024
         direct_url = f"{primary}/files/{urllib.parse.quote(f.name)}"
-        scheme_url = f"apple-magnifier://install?url={urllib.parse.quote(direct_url, safe=':/')}"
-        if f.suffix.lower() in (".ipa", ".tipa"):
+        suffix = f.suffix.lower()
+        # 先校验包体结构：无效包（2 字节占位符、坏 zip、目录层级错）不再下发安装按钮，
+        # 否则 TrollStore 会弹难懂的 Parse Error 301，用户根本不知道是文件本身有问题
+        problem = ipa_problem(f) if suffix in (".ipa", ".tipa") else dylib_problem(f)
+        if problem:
+            cards.append(
+                f'<div class="card card-bad"><div class="fname">{html.escape(f.name)}'
+                f'<span class="size">{size_mb:.4f} MB / {f.stat().st_size} B</span></div>'
+                f'<div class="badmsg">⚠ 这个包无法使用：{html.escape(problem)}<br/>'
+                f'请用完整的原文件覆盖 packages 目录里的它：'
+                f'{"IPA 内须为 Payload/xxx.app/Info.plist 结构" if suffix in (".ipa", ".tipa") else "须为 Mach-O arm64 dylib"}。</div>'
+                f'<div class="url">{html.escape(direct_url)}</div></div>'
+            )
+            continue
+        if suffix in (".ipa", ".tipa"):
+            scheme_url = f"apple-magnifier://install?url={urllib.parse.quote(direct_url, safe=':/')}"
             qr = make_qr_data_uri(scheme_url)
             qr_html = f'<img class="qr" src="{qr}" alt="QR"/>' if qr else ""
             action = (
@@ -469,6 +543,8 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHe
 h1{{font-size:20px;margin:0 0 8px}} .sub{{color:#4e5969;font-size:13px;margin-bottom:16px}}
 .warn{{background:#fff7e6;border:1px solid #ffd591;padding:12px 14px;border-radius:8px;font-size:13px;line-height:1.7;margin-bottom:18px}}
 .card{{background:#fff;border:1px solid #e5e6eb;border-radius:10px;padding:16px;margin-bottom:14px}}
+.card-bad{{border-color:#f53f3f;background:#fff2f0}}
+.badmsg{{color:#cb2634;font-size:13px;line-height:1.7;margin:8px 0 4px}}
 .fname{{font-size:16px;font-weight:600}} .size{{color:#8f959e;font-size:12px;font-weight:400;margin-left:8px}}
 .hint{{color:#4e5969;font-size:13px;margin:6px 0 12px}}
 .row{{display:flex;align-items:center;gap:14px;flex-wrap:wrap}}
@@ -1096,12 +1172,19 @@ class MainWindow(QMainWindow):
             self.lbl_helper.setText("Helper 未缓存（首次安装时自动下载）")
 
     def update_pkg_label(self) -> None:
-        files = {p.name.lower(): p.name for p in PACKAGES_DIR.iterdir()
+        paths = {p.name.lower(): p for p in PACKAGES_DIR.iterdir()
                  if p.is_file() and p.suffix.lower() in (".ipa", ".tipa", ".dylib")}
+        files = {k: v.name for k, v in paths.items()}
         self.lbl_pkg.setText("packages: " + (", ".join(files.values()) if files else "空（点「下载 TrollFools.tipa」或「导入 IPA / dylib」）"))
         checks = []
         for need in ("trollfools.tipa", "touchdemo.ipa", "libttkall.dylib"):
-            checks.append(f"{'✓' if need in files else '✗'} {need}")
+            p = paths.get(need)
+            if p is None:
+                checks.append(f"✗ {need}")
+                continue
+            # 存在≠可用：占位文件/损坏包要在界面上直接标出来，避免手机端报 Parse Error 才回头查
+            problem = ipa_problem(p) if p.suffix.lower() in (".ipa", ".tipa") else dylib_problem(p)
+            checks.append(f"⚠ {need}(无效)" if problem else f"✓ {need}")
         self.lbl_pkg_check.setText("必需包：" + "   ".join(checks))
         self.update_server_url_label()
 
@@ -1558,10 +1641,13 @@ class MainWindow(QMainWindow):
         if not self.server.httpd:
             QMessageBox.information(self, "提示", "请先启动分发服务")
             return
-        pkgs = sorted(p for p in PACKAGES_DIR.iterdir()
-                      if p.is_file() and p.suffix.lower() in (".ipa", ".tipa"))
+        pkgs = sorted(
+            (p for p in PACKAGES_DIR.iterdir()
+             if p.is_file() and p.suffix.lower() in (".ipa", ".tipa") and not ipa_problem(p)),
+            key=lambda p: p.name.lower(),
+        )
         if not pkgs:
-            QMessageBox.information(self, "提示", "packages 里还没有 IPA / tipa 包")
+            QMessageBox.information(self, "提示", "packages 里还没有可用的 IPA / tipa 包（占位或损坏的文件不会生成链接）")
             return
         direct = f"{self.server.url()}files/{urllib.parse.quote(pkgs[0].name)}"
         scheme = f"apple-magnifier://install?url={urllib.parse.quote(direct, safe=':/')}"
@@ -1603,15 +1689,32 @@ class MainWindow(QMainWindow):
             return
         import shutil
 
-        added = []
+        added, rejected = [], []
         for p in paths:
             src = Path(p)
-            dst = PACKAGES_DIR / src.name
-            shutil.copyfile(src, dst)
+            suffix = src.suffix.lower()
+            if suffix in (".ipa", ".tipa"):
+                problem = ipa_problem(src)
+            elif suffix == ".dylib":
+                problem = dylib_problem(src)
+            else:
+                problem = "不支持的文件类型"
+            if problem:
+                # 无效包直接拦下：不复制到 packages，避免之后扫码装出 Parse Error 301
+                rejected.append(f"{src.name}：{problem}")
+                continue
+            shutil.copyfile(src, PACKAGES_DIR / src.name)
             added.append(src.name)
         self.update_pkg_label()
-        log(f"[分发] 已导入 {len(added)} 个包: {', '.join(added)}")
-        QMessageBox.information(self, "导入完成", f"已加入 packages：\n" + "\n".join(added))
+        if added:
+            log(f"[分发] 已导入 {len(added)} 个包: {', '.join(added)}")
+        if rejected:
+            log("[分发] 拒绝导入无效包: " + " | ".join(rejected))
+            QMessageBox.warning(self, "部分文件无效，未导入",
+                                "以下文件校验未通过：\n\n" + "\n".join(rejected)
+                                + ("\n\n已导入：" + "、".join(added) if added else ""))
+        elif added:
+            QMessageBox.information(self, "导入完成", "已加入 packages：\n" + "\n".join(added))
 
     def save_log(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "保存日志", str(DATA_DIR / "TrollDeploy.log"), "文本日志 (*.log *.txt)")
